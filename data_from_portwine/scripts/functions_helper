@@ -3111,13 +3111,13 @@ edit_db_from_gui () {
                 fi
             fi
 
-            # HACK: Escaping backslashes and quotes for Windows paths
-            proxy_mod_db=$(echo "$proxy_mod_db" | sed 's/\\/\\\\\\\\/g; s/"/\\"/g')
-            proxy_mod_db_escaped=$(printf '%s\n' "$proxy_mod_db" | sed 's/[\/&]/\\&/g')
-
-            if [[ $(<"${PORTWINE_DB_FILE}") =~ export\ ${mod_db}= ]]
-            then sed -i "s|export ${mod_db}=.*|export ${mod_db}=\"${proxy_mod_db_escaped}\"|g" "${PORTWINE_DB_FILE}"
-            else echo "export ${mod_db}=\"${proxy_mod_db}\"" >> "${PORTWINE_DB_FILE}"
+            # Экранируем для PPDB, а при замене строки — ещё и для sed.
+            proxy_mod_db=$(printf '%s\n' "$proxy_mod_db" | sed 's/\\/\\\\\\\\/g; s/["$`]/\\&/g') || return 1
+            if grep -q "^export ${mod_db}=" "$PORTWINE_DB_FILE" ; then
+                proxy_mod_db_escaped=$(printf '%s\n' "$proxy_mod_db" | sed 's/[\\|&]/\\&/g') || return 1
+                sed -i "s|^export ${mod_db}=.*|export ${mod_db}=\"${proxy_mod_db_escaped}\"|" "$PORTWINE_DB_FILE" || return 1
+            else
+                printf 'export %s="%s"\n' "$mod_db" "$proxy_mod_db" >> "$PORTWINE_DB_FILE" || return 1
             fi
         done
     fi
@@ -4798,7 +4798,19 @@ pw_run () {
         | grep -vE '^PW_GENERATE_' \
         | tee -a "$PW_TMPFS_PATH/var.log"
 
-    proxy_launch_parameters=${LAUNCH_PARAMETERS//\\\\/\\}
+    local remaining=${LAUNCH_PARAMETERS//\\\\/\\} argument
+    local argument_pattern='^(("[^"]*"|[^"[:space:]])+)'
+    local -a launch_arguments=()
+    while [[ -n "${remaining//[[:space:]]/}" ]] ; do
+        remaining="${remaining#"${remaining%%[![:space:]]*}"}"
+        if [[ ! "$remaining" =~ $argument_pattern ]] ; then
+            print_error "Invalid launch arguments"
+            return 1
+        fi
+        argument="${BASH_REMATCH[1]}"
+        launch_arguments+=("${argument//\"/}")
+        remaining="${remaining:${#argument}}"
+    done
     if [[ "$PW_USE_RUNTIME" == 1 ]] \
     && [[ "$PW_WINE_USE" != "USE_SYSTEM_WINE" ]]
     then
@@ -4822,7 +4834,7 @@ pw_run () {
             VK_INSTANCE_LAYERS=${PW_VK_INSTANCE_LAYERS} \
             ${PW_GAMEMODERUN_SLR} \
             ${PW_ADD_VAR_SLR} \
-            "${WINELOADER}" "$@" ${proxy_launch_parameters} &>>"${PW_LOG_TO_FILE}"
+            "${WINELOADER}" "$@" "${launch_arguments[@]}" &>>"${PW_LOG_TO_FILE}"
         else
             if [[ "$PW_USE_TERMINAL" == 1 ]] ; then
                 PW_ADD_TO_ARGS_IN_RUNTIME="--xterm"
@@ -4841,7 +4853,7 @@ pw_run () {
             VK_INSTANCE_LAYERS="${PW_VK_INSTANCE_LAYERS}" \
             ${PW_GAMEMODERUN_SLR} \
             ${PW_ADD_VAR_SLR} \
-            "${WINELOADER}" "$@" ${proxy_launch_parameters} &>>"${PW_LOG_TO_FILE}"
+            "${WINELOADER}" "$@" "${launch_arguments[@]}" &>>"${PW_LOG_TO_FILE}"
             print_info "Update prefix log:"
             [[ -f "${PW_TMPFS_PATH}/update_pfx_log" ]] && cat "${PW_TMPFS_PATH}/update_pfx_log"
             echo
@@ -4869,7 +4881,7 @@ pw_run () {
             ${PW_ADD_VAR_SLR} \
             ${PW_INHIBIT_SLR} \
             ${PW_TASKSET_SLR} \
-            "${WINELOADER}" "$@" ${proxy_launch_parameters} &>>"${PW_LOG_TO_FILE}"
+            "${WINELOADER}" "$@" "${launch_arguments[@]}" &>>"${PW_LOG_TO_FILE}"
             wait_wineserver
         else
             print_info "Update prefix log:"
@@ -4888,7 +4900,7 @@ pw_run () {
             ${PW_ADD_VAR_SLR} \
             ${PW_INHIBIT_SLR} \
             ${PW_TASKSET_SLR} \
-            "${WINELOADER}" "$@" ${proxy_launch_parameters}
+            "${WINELOADER}" "$@" "${launch_arguments[@]}"
             wait_wineserver
         fi
     fi
@@ -5074,12 +5086,15 @@ portwine_launch () {
 
             cat > "${run_after_bat}" <<EOF
 @echo off
-start "" "z:${portwine_exe}"
+start "" "%PW_RUN_AFTER_MAIN_PATH%" ${LAUNCH_PARAMETERS//\\\\/\\}
 timeout /t ${wait_delay_int} /nobreak
-start "" "z:${PW_RUN_AFTER_EXE}"
+start "" "%PW_RUN_AFTER_SECOND_PATH%"
 EOF
 
-            pw_run "${PW_VD_TMP[@]}" cmd /c "z:${run_after_bat}"
+            PW_RUN_AFTER_MAIN_PATH="z:${portwine_exe}" \
+            PW_RUN_AFTER_SECOND_PATH="z:${PW_RUN_AFTER_EXE}" \
+            LAUNCH_PARAMETERS="" \
+                pw_run "${PW_VD_TMP[@]}" cmd /c "z:${run_after_bat}"
             try_remove_file "${run_after_bat}"
         else
             case "${portwine_exe,,}" in
